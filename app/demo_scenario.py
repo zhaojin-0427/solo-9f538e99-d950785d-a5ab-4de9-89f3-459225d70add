@@ -68,3 +68,45 @@ def revised_demo_request(new_weight_b05: float = REWEIGH_NEW_WEIGHT, objective: 
         if box["box_code"] == REWEIGH_BOX_CODE:
             box["weight_kg"] = new_weight_b05
     return payload
+
+
+# ---------------------------------------------------------------- 交展复检演示
+
+def _demo_peak(second_no: int) -> float:
+    """演示用基准峰值：1.0~1.5g 的规律波动（g）。"""
+    return round(1.0 + (second_no % 6) * 0.1, 2)
+
+
+def _demo_records(first: int, last: int, spikes: dict[int, float]) -> list[dict]:
+    return [
+        {"second_no": s, "peak_g": spikes.get(s, _demo_peak(s))}
+        for s in range(first, last + 1)
+    ]
+
+
+# 小窗口演示（/docs 手工点）：B01 第 1 站卸，卸箱秒号 13，考核窗口第 1~12 秒；
+# 限值 2.5g；第 3、10 秒超限；两批乱序补传，先补 1~6 再补 7~12。
+HANDOVER_DEMO: dict = {
+    "box_code": "B01",
+    "impact_limit": {"impact_limit_g": 2.5, "note": "展箱运输冲击限值 2.5g", "updated_by": "调度员"},
+    "unload": {"unload_second": 13, "reporter": "第1站场馆"},
+    "batch1": {"source": "记录仪-批次1(秒1~6)", "records": _demo_records(1, 6, {3: 3.4})},
+    "batch2": {"source": "记录仪-批次2(秒7~12)", "records": _demo_records(7, 12, {10: 3.1})},
+    "conflict_batch": {
+        "source": "记录仪-异常批次",
+        "records": [{"second_no": 3, "peak_g": 9.9}],
+    },
+    "confirm_seconds": [3, 10],
+    "correction": {
+        "unload": {"unload_second": 15, "reporter": "第1站场馆(更正)"},
+        "batch3": {"source": "记录仪-批次3(秒13~14)", "records": _demo_records(13, 14, {14: 3.3})},
+        "confirm_seconds": [14],
+    },
+    "description": (
+        "交展复检演示：限值 2.5g，B01 卸于第 13 秒（窗口 1~12）。"
+        "批次1(1~6) 后查箱：缺测 7~12 + 第 3 秒超限待检 → 暂缓；"
+        "批次2(7~12) 后：第 3、10 秒待检 → 暂缓；确认 [3,10] → 可交展；"
+        "更正卸箱为第 15 秒并补传 13~14（第 14 秒超限）→ 新超限秒不在原确认范围，"
+        "再次暂缓；确认 [14] → 可交展。"
+    ),
+}

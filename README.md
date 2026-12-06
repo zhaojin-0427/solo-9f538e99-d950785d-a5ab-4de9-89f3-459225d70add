@@ -1,4 +1,4 @@
-# 巡展车单车多站配载（FastAPI + SQLite + Docker Compose）
+# 巡展车单车多站配载 + 展箱交展复检（FastAPI + SQLite + Docker Compose）
 
 巡展车在各站卸箱后，后续行车段的前/后轴荷可能跌出允许范围。本服务录入
 **空车前后轴荷、轴距、轴荷允许范围、至多 8 个箱位距前轴的距离**，以及每箱的
@@ -7,10 +7,19 @@
 存入 SQLite，支撑“凭表号报实装 → 一致才开单 → 复秤改重级联失效 → 凭单号查准出”
 的完整闭环。
 
+在此基础上，场馆侧提供**展箱交展复检**闭环：凭**出车单上的实装箱号**和
+**配载表上的卸货站次**认箱；每趟（一张出车单）设定**冲击限值**；各站登记并可
+更正**实际卸箱秒号**；记录仪从发车第 1 秒起每秒一个冲击峰值，数小时日志可
+**乱序分批补传**（同秒同值只记一条，同秒异值整批退回）；查箱时列出第 1 秒至
+卸下前一秒的**缺测秒段**和**待复检超限秒**；未报卸箱、缺测或还有超限秒待检即
+**暂缓交展**；场馆复检通过后按箱报上查过的超限秒号——确认**按秒覆盖**，补传或
+更正卸箱时刻带出的新超限秒不在原确认范围内，需再次复检后才可交展。
+
 - 交互文档：启动后打开 <http://127.0.0.1:8000/docs>（Swagger UI，可直接在页面上调试）
-- 引导演示页：<http://127.0.0.1:8000/>（零依赖单页，一键跑完整个业务流）
-- 命令行端到端演示：`python scripts/demo_flow.py`（44 项断言）
-- 自动化测试：`pytest`（13 项，含求解器与 API 全流程）
+- 引导演示页：<http://127.0.0.1:8000/>（零依赖单页，一键跑完整个业务流 + 交展复检流）
+- 命令行端到端演示：`python scripts/demo_flow.py`（配载 44 项断言）、
+  `python scripts/demo_handover.py`（交展复检 28 项断言）
+- 自动化测试：`pytest`（18 项，含求解器、配载 API 全流程与交展复检全流程）
 
 ---
 
@@ -175,6 +184,85 @@ curl -s -X POST $BASE/api/stowage-plans/$PLAN_NO/loading-report -H 'Content-Type
 其它查询：`GET /api/stowage-plans`、`GET /api/stowage-plans/{plan_no}`、
 `GET /api/dispatch-orders`、`GET /api/weighings?box_code=B05`。
 
+### 3.6 展箱交展复检：从暂缓到可交展（/docs 演示脚本）
+
+> 以下命令可直接照抄到终端，或在 /docs 展开 **交展复检** 分组逐个 **Try it out**。
+> 演示数据可由 `GET /api/demo/scenario` 的 `handover` 字段整体取到（小窗口：卸于第 13 秒，
+> 考核窗口第 1~12 秒，限值 2.5g，第 3、10 秒超限）。
+> 先按 3.2~3.3 建表报装开出车单，记下 `ORDER_NO`。
+
+```bash
+ORDER_NO=DC-...   # 3.3 开出的出车单号；BOX=B01（单上实装、表上第 1 站卸）
+
+# ① 查箱：未设限值 + 未报卸箱 → 暂缓交展
+curl -s $BASE/api/dispatch-orders/$ORDER_NO/boxes/B01/handover | python3 -m json.tool
+#   "handover_ready": false, "defer_reasons": [limit_not_set, unload_not_reported]
+
+# ② 每趟设定冲击限值（可重复调用即更新）
+curl -s -X PUT $BASE/api/dispatch-orders/$ORDER_NO/impact-limit \
+  -H 'Content-Type: application/json' \
+  -d '{"impact_limit_g": 2.5, "note": "展箱运输冲击限值", "updated_by": "调度员"}'
+
+# ③ 第 1 站登记实际卸箱秒号：第 13 秒卸下（考核窗口 = 第 1~12 秒）
+curl -s -X PUT $BASE/api/dispatch-orders/$ORDER_NO/boxes/B01/unload \
+  -H 'Content-Type: application/json' \
+  -d '{"unload_second": 13, "reporter": "第1站场馆"}'
+# 再查箱 → 暂缓：缺测秒段 1~12
+
+# ④ 记录仪日志乱序分批补传：先传第 1~6 秒（第 3 秒 3.4g 超限）
+curl -s -X POST $BASE/api/dispatch-orders/$ORDER_NO/impact-logs \
+  -H 'Content-Type: application/json' \
+  -d '{"source": "记录仪-批次1", "records": [
+        {"second_no":1,"peak_g":1.1},{"second_no":2,"peak_g":1.2},{"second_no":3,"peak_g":3.4},
+        {"second_no":4,"peak_g":1.4},{"second_no":5,"peak_g":1.5},{"second_no":6,"peak_g":1.0}]}'
+# 补传期间照常查箱 → 暂缓：缺测 7~12 + 第 3 秒超限待复检
+
+# ⑤ 再传第 7~12 秒（第 10 秒 3.1g 超限）→ 缺测清零，剩超限秒待复检
+curl -s -X POST $BASE/api/dispatch-orders/$ORDER_NO/impact-logs \
+  -H 'Content-Type: application/json' \
+  -d '{"source": "记录仪-批次2", "records": [
+        {"second_no":7,"peak_g":1.1},{"second_no":8,"peak_g":1.2},{"second_no":9,"peak_g":1.3},
+        {"second_no":10,"peak_g":3.1},{"second_no":11,"peak_g":1.5},{"second_no":12,"peak_g":1.0}]}'
+
+# ⑥ 同秒同值重传批次① → 幂等去重（inserted=0）；把第 3 秒改成 9.9 → 409 整批退回
+curl -s -X POST $BASE/api/dispatch-orders/$ORDER_NO/impact-logs \
+  -H 'Content-Type: application/json' -d '{"records":[{"second_no":3,"peak_g":9.9}]}'
+#   409：detail.conflicts 给出 {second_no:3, stored_peak_g:3.4, incoming_peak_g:9.9}，一条不写
+
+# ⑦ 场馆复检通过，按箱报上查过的超限秒号 → 可交展
+curl -s -X POST $BASE/api/dispatch-orders/$ORDER_NO/boxes/B01/recheck-confirmations \
+  -H 'Content-Type: application/json' \
+  -d '{"seconds": [3, 10], "confirmed_by": "场馆复检员", "note": "现场复检通过"}'
+#   "handover_ready": true —— 可交展
+
+# ⑧ 更正卸箱时刻（13→15）并补传第 13~14 秒（第 14 秒 3.3g 超限）
+curl -s -X PUT $BASE/api/dispatch-orders/$ORDER_NO/boxes/B01/unload \
+  -H 'Content-Type: application/json' -d '{"unload_second": 15, "reporter": "第1站场馆(更正)"}'
+curl -s -X POST $BASE/api/dispatch-orders/$ORDER_NO/impact-logs \
+  -H 'Content-Type: application/json' \
+  -d '{"records": [{"second_no":13,"peak_g":1.2},{"second_no":14,"peak_g":3.3}]}'
+# 再查箱 → 重新暂缓：新超限秒 14 不在原确认范围（原确认仍覆盖 3、10）
+
+# ⑨ 复检确认新超限秒 → 再度可交展
+curl -s -X POST $BASE/api/dispatch-orders/$ORDER_NO/boxes/B01/recheck-confirmations \
+  -H 'Content-Type: application/json' -d '{"seconds": [14], "confirmed_by": "场馆复检员"}'
+
+# 整趟总览：单上每箱的交展状态
+curl -s $BASE/api/dispatch-orders/$ORDER_NO/handover-boxes | python3 -m json.tool
+```
+
+规则要点：
+
+- **认箱**：箱号必须出现在出车单 `actual_loading_json` 的实装明细中，卸货站次取自
+  配载表录入；认不出 → `404`；
+- **暂缓交展**四判据（`defer_reasons`）：`limit_not_set` 未设限值、
+  `unload_not_reported` 未报卸箱、`missing_segments` 有缺测秒段、
+  `pending_recheck` 有超限秒待复检；全部消除才 `handover_ready=true`；
+- **补传**：同秒同值幂等去重；同秒异值（批内或与库内冲突）→ `409` 整批退回、一条不写；
+- **复检确认**：只接受该箱当前窗口内的超限秒，误报非超限秒 → `409` 整批退回；
+  确认按（单，箱，秒）落库，**只覆盖已复检的秒**——补传或更正卸箱时刻带出的新超限秒
+  需再次确认；卸箱秒号改小后，出窗的秒及其确认不再参与判定。
+
 ---
 
 ## 4. 算法与物理模型
@@ -206,15 +294,26 @@ stowage_plans    配载表：plan_no(P L...), objective, feasible, status(valid/
                  moved_count, worst_margin_kg, message
 dispatch_orders  出车单：order_no(DC...), plan_no(FK, UNIQUE), status(issued/invalid),
                  invalid_reason, actual_loading_json, reporter, snapshot_json
+trip_impact_limits   每趟冲击限值：order_no(PK→出车单), impact_limit_g, note, updated_by, 时间戳
+unload_events        卸箱登记：order_no+box_code(PK), unload_stop(表上站次快照),
+                     unload_second(实际卸箱秒号), reporter, 时间戳（更正即更新本行）
+impact_samples       记录仪日志：order_no+second_no(PK), peak_g, source, created_at
+                     —— 同秒同值幂等去重；同秒异值整批退回，不落库
+recheck_confirmations 复检确认：order_no+box_code+second_no(PK), confirmed_by, note, created_at
+                     —— 按秒覆盖；新出现的超限秒不在旧确认范围
 ```
 
 - 建配载表时，每个箱的录入重量同时写一条 `weighings(source=plan_input)`；
 - `POST /api/weighings` 对同箱最近一次称重比较：**重量变化**才把所有含该箱的
   `valid` 配载表置 `invalid`，并把其 `issued` 出车单级联置 `invalid`（同一事务）；
   重量不变只追加流水、不失效；
-- 出车单查询实时联表判断 `departable = 单状态 issued 且表状态 valid`。
+- 出车单查询实时联表判断 `departable = 单状态 issued 且表状态 valid`；
+- 交展复检不存派生状态：查箱时由 `trip_impact_limits / unload_events /
+  impact_samples / recheck_confirmations` 实时算出缺测秒段、超限秒与暂缓原因，
+  因此补传、更正卸箱、改限值都即时反映到查询结果；
 - 数据库路径由 `DB_PATH` 环境变量控制；默认 `./data/stowage.db`，
-  容器内为 `/app/data/stowage.db`（Compose 绑定挂载 `./data`）。
+  容器内为 `/app/data/stowage.db`（Compose 绑定挂载 `./data`，沿用原 SQLite 卷，
+  新表随 `init_db()` 幂等创建，旧库文件直接升级无需迁移）。
 
 ## 6. 目录结构
 
@@ -222,16 +321,18 @@ dispatch_orders  出车单：order_no(DC...), plan_no(FK, UNIQUE), status(issued
 /workspace
 ├── app/
 │   ├── main.py            # FastAPI 路由、异常处理、生命周期、根演示页
-│   ├── schemas.py         # Pydantic 请求模型与跨字段校验
+│   ├── schemas.py         # Pydantic 请求模型与跨字段校验（含交展复检入参）
 │   ├── solver.py          # 轴荷物理模型 + 全枚举 + 双目标选优 + 无解诊断
-│   ├── db.py              # SQLite 连接与建表
+│   ├── db.py              # SQLite 连接与建表（配载 3 表 + 交展复检 4 表）
 │   ├── storage.py         # 仓储/业务编排：落库、复秤级联、报装校验开单
-│   ├── demo_scenario.py   # 内置演示场景（与题面故事一致）
-│   └── static/index.html  # 零依赖引导演示页（/）
-├── tests/                 # pytest：求解器 9 项 + API 全流程 4 项
+│   ├── handover.py        # 交展复检：认箱、限值、卸箱登记、日志补传、复检确认
+│   ├── demo_scenario.py   # 内置演示场景（配载 + 复秤 + 交展复检演示数据）
+│   └── static/index.html  # 零依赖引导演示页（/，含交展复检演示区）
+├── tests/                 # pytest：求解器 9 项 + 配载 API 4 项 + 交展复检 5 项
 ├── scripts/
-│   ├── demo_flow.py       # 对运行服务的端到端演示（44 断言）
-│   └── selftest.sh        # pytest + 临时库起服务 + demo_flow 一键自检
+│   ├── demo_flow.py       # 配载端到端演示（44 断言）
+│   ├── demo_handover.py   # 交展复检端到端演示：暂缓 → 可交展（28 断言）
+│   └── selftest.sh        # pytest + 临时库起服务 + 两个演示脚本一键自检
 ├── docs/self-test-report.md
 ├── Dockerfile
 ├── docker-compose.yml
@@ -244,11 +345,16 @@ dispatch_orders  出车单：order_no(DC...), plan_no(FK, UNIQUE), status(issued
 
 详见 [`docs/self-test-report.md`](docs/self-test-report.md)。摘要：
 
-- `python3 -m pytest tests/`：**13 passed**；
-- `bash scripts/selftest.sh`：pytest 通过 + 临时服务端到端 **44 项断言全部通过**；
+- `python3 -m pytest tests/`：**18 passed**（求解器 9 + 配载 API 4 + 交展复检 5）；
+- `bash scripts/selftest.sh`：pytest 通过 + 临时服务端到端 **44 + 28 项断言全部通过**；
 - 对常驻 uvicorn 跑 `scripts/demo_flow.py`：覆盖 /docs、求解（两目标）、无解、
   建表落库、错报 409 差异、正确开单、查单、复秤级联失效、旧单不可出、旧表退回、
   重建重开、SQLite 三表核对；
+- 对常驻 uvicorn 跑 `scripts/demo_handover.py`：覆盖认箱 404、未设限值/未报卸箱暂缓、
+  设限值、登记卸箱、3 小时日志乱序 3 批补传（补传期间照常查箱）、同秒同值幂等去重、
+  同秒异值 409 整批退回且库内不变、缺测清零后超限待检、误报非超限秒 409、
+  复检确认后可交展、更正卸箱+补传带出新超限秒重新暂缓（原确认仍覆盖旧秒）、
+  确认新秒再度可交展、整趟总览；
 - 演示页内联 JS 通过 `node --check`；`docker-compose.yml` 通过 YAML 解析校验。
 
 ## 8. 已知限制 / 待补
@@ -263,4 +369,7 @@ dispatch_orders  出车单：order_no(DC...), plan_no(FK, UNIQUE), status(issued
   （空车轴荷在回包 `vehicle` 与基线中展示，不作为约束段）。
 - 暂未提供鉴权/多用户与装车员权限；出车单为“一表一单”（`plan_no` 唯一），
   重复上报幂等返回原单。
+- 交展复检：记录仪日志按“趟”（出车单）存储，未建模多台记录仪/多车并发；
+  卸箱更正只留当前值（返回里带原秒号），未留更正历史流水；复检确认不支持撤销；
+  超限判定为 `peak_g > impact_limit_g`（含 1e-9 容差），未分级（警告/严重）。
 - 未做前端构建工程（演示页为原生 HTML/JS），也未加 CI 配置。

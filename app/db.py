@@ -1,4 +1,4 @@
-"""SQLite 持久化：称重记录、配载表、出车单。
+"""SQLite 持久化：称重记录、配载表、出车单、展箱交展复检。
 
 数据库路径由环境变量 ``DB_PATH`` 覆盖（Docker Compose 中指向挂载卷
 ``/app/data/stowage.db``）；默认放在仓库根目录 ``data/stowage.db``。
@@ -75,6 +75,50 @@ CREATE TABLE IF NOT EXISTS dispatch_orders (
 );
 CREATE INDEX IF NOT EXISTS idx_orders_plan ON dispatch_orders(plan_no);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON dispatch_orders(status);
+
+-- 展箱交展复检：每趟（出车单）冲击限值
+CREATE TABLE IF NOT EXISTS trip_impact_limits (
+    order_no       TEXT PRIMARY KEY REFERENCES dispatch_orders(order_no),
+    impact_limit_g REAL NOT NULL,           -- 冲击限值（g），超过即超限
+    note           TEXT,
+    updated_by     TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at     TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+-- 各站登记/更正的实际卸箱秒号（一单一箱一行，更正即更新）
+CREATE TABLE IF NOT EXISTS unload_events (
+    order_no       TEXT NOT NULL REFERENCES dispatch_orders(order_no),
+    box_code       TEXT NOT NULL,
+    unload_stop    INTEGER NOT NULL,        -- 配载表上的卸货站次（认箱快照）
+    unload_second  INTEGER NOT NULL,        -- 发车起第几秒卸下（>=1）
+    reporter       TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at     TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    PRIMARY KEY (order_no, box_code)
+);
+
+-- 记录仪冲击日志：趟级，每秒一个峰值；同秒同值幂等去重，异值整批退回
+CREATE TABLE IF NOT EXISTS impact_samples (
+    order_no   TEXT NOT NULL REFERENCES dispatch_orders(order_no),
+    second_no  INTEGER NOT NULL,            -- 发车起第几秒（>=1）
+    peak_g     REAL NOT NULL,               -- 该秒冲击峰值（g）
+    source     TEXT,                        -- 记录仪/批次来源
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    PRIMARY KEY (order_no, second_no)
+);
+CREATE INDEX IF NOT EXISTS idx_impact_samples_order ON impact_samples(order_no, second_no);
+
+-- 场馆复检确认：按箱按秒覆盖；新出现的超限秒不在旧确认范围内
+CREATE TABLE IF NOT EXISTS recheck_confirmations (
+    order_no     TEXT NOT NULL,
+    box_code     TEXT NOT NULL,
+    second_no    INTEGER NOT NULL,          -- 已复检通过的超限秒
+    confirmed_by TEXT,
+    note         TEXT,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    PRIMARY KEY (order_no, box_code, second_no)
+);
 """
 
 

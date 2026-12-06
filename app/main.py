@@ -23,10 +23,18 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import storage
+from . import handover, storage
 from .db import db_path, init_db
-from .demo_scenario import DEMO_REQUEST, REWEIGH_DEMO
-from .schemas import LoadingReportIn, StowageRequest, WeighingIn
+from .demo_scenario import DEMO_REQUEST, HANDOVER_DEMO, REWEIGH_DEMO
+from .schemas import (
+    ImpactLimitIn,
+    ImpactLogBatchIn,
+    LoadingReportIn,
+    RecheckConfirmIn,
+    StowageRequest,
+    UnloadReportIn,
+    WeighingIn,
+)
 from .solver import solve_request
 
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
@@ -52,6 +60,19 @@ DESCRIPTION = """
 6. **复秤失效**：`POST /api/weighings` 录入复秤改重后，所有含该箱的旧配载表及
    对应出车单级联失效；`GET /api/dispatch-orders/{order_no}` 可凭单号查询是否仍准出车。
 
+## 展箱交展复检（场馆侧）
+
+7. **认箱**：凭出车单上的实装箱号 + 配载表上的卸货站次确定“某趟的某箱”；
+8. **每趟限值**：`PUT /api/dispatch-orders/{order_no}/impact-limit` 设定本趟冲击限值；
+9. **卸箱登记**：`PUT /api/dispatch-orders/{order_no}/boxes/{box_code}/unload`
+   登记/更正实际卸箱秒号（考核窗口 = 第 1 秒 ~ 卸下前一秒）；
+10. **日志补传**：`POST /api/dispatch-orders/{order_no}/impact-logs` 乱序分批补传
+    记录仪秒级峰值——同秒同值只记一条，同秒异值整批退回；
+11. **查箱**：`GET /api/dispatch-orders/{order_no}/boxes/{box_code}/handover`
+    列出缺测秒段与待复检超限秒；未报卸箱/缺测/有超限待检即暂缓交展；
+12. **复检确认**：`POST .../recheck-confirmations` 按箱报上查过的超限秒号；
+    补传或更正卸箱时刻带出的新超限秒不在原确认范围内，需再次确认。
+
 可先调用 `GET /api/demo/scenario` 取整套演示数据，或直接打开根路径的 guided 演示页。
 """
 
@@ -73,6 +94,7 @@ app = FastAPI(
         {"name": "称重", "description": "称重录入与复秤改重（触发旧表/旧单失效）"},
         {"name": "配载表", "description": "配载表查询"},
         {"name": "出车单", "description": "凭表号报实装箱位开单、凭单号查询准出状态"},
+        {"name": "交展复检", "description": "冲击限值、卸箱秒号、记录仪日志补传、超限复检确认与交展状态"},
         {"name": "系统", "description": "健康检查"},
     ],
 )
@@ -117,6 +139,7 @@ def demo_scenario() -> dict[str, Any]:
     return {
         "request": DEMO_REQUEST,
         "reweigh": REWEIGH_DEMO,
+        "handover": HANDOVER_DEMO,
         "description": (
             "6 箱 8 位、3 个卸货站；现位布局第 2 段（第一站卸 B01/B02 后）"
             "前轴 1548kg 低于下限 1600kg。min_moves 仅需把 B05 从 7 位移到 1 位。"
@@ -219,3 +242,62 @@ def list_dispatch_orders() -> list[dict[str, Any]]:
 @app.get("/api/dispatch-orders/{order_no}", tags=["出车单"], summary="凭出车单号查询是否仍准出车")
 def get_dispatch_order(order_no: str) -> dict[str, Any]:
     return storage.get_order(order_no)
+
+
+# ---------------------------------------------------------------- 交展复检
+
+@app.put(
+    "/api/dispatch-orders/{order_no}/impact-limit",
+    tags=["交展复检"],
+    summary="设定/更新本趟冲击限值（每趟一份）",
+)
+def set_impact_limit(order_no: str, req: ImpactLimitIn) -> dict[str, Any]:
+    return handover.set_impact_limit(order_no, req.impact_limit_g, req.note, req.updated_by)
+
+
+@app.post(
+    "/api/dispatch-orders/{order_no}/impact-logs",
+    tags=["交展复检"],
+    summary="乱序分批补传记录仪冲击日志（同秒同值去重，同秒异值整批退回）",
+)
+def upload_impact_logs(order_no: str, batch: ImpactLogBatchIn) -> dict[str, Any]:
+    records = [r.model_dump() for r in batch.records]
+    return handover.upload_impact_logs(order_no, records, batch.source)
+
+
+@app.put(
+    "/api/dispatch-orders/{order_no}/boxes/{box_code}/unload",
+    tags=["交展复检"],
+    summary="登记/更正该箱实际卸箱秒号（凭单上实装箱号+表上卸货站次认箱）",
+)
+def report_unload(order_no: str, box_code: str, req: UnloadReportIn) -> dict[str, Any]:
+    return handover.report_unload(order_no, box_code, req.unload_second, req.reporter)
+
+
+@app.get(
+    "/api/dispatch-orders/{order_no}/boxes/{box_code}/handover",
+    tags=["交展复检"],
+    summary="查箱：缺测秒段 + 待复检超限秒 + 是否可交展",
+)
+def get_box_handover(order_no: str, box_code: str) -> dict[str, Any]:
+    return handover.get_box_handover(order_no, box_code)
+
+
+@app.post(
+    "/api/dispatch-orders/{order_no}/boxes/{box_code}/recheck-confirmations",
+    tags=["交展复检"],
+    summary="场馆复检通过，按箱报上查过的超限秒号（按秒覆盖）",
+)
+def confirm_recheck(order_no: str, box_code: str, req: RecheckConfirmIn) -> dict[str, Any]:
+    return handover.confirm_recheck(
+        order_no, box_code, req.seconds, req.confirmed_by, req.note
+    )
+
+
+@app.get(
+    "/api/dispatch-orders/{order_no}/handover-boxes",
+    tags=["交展复检"],
+    summary="整趟交展总览：单上每个实装箱的交展状态",
+)
+def get_order_handover_boxes(order_no: str) -> dict[str, Any]:
+    return handover.get_order_handover_overview(order_no)

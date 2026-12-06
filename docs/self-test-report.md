@@ -1,4 +1,4 @@
-# 自测报告（2026-12-06）
+# 自测报告（2026-12-06，含展箱交展复检）
 
 ## 环境
 
@@ -10,7 +10,7 @@
 
 ## 1. 自动化测试：`python3 -m pytest tests/`
 
-结果：**13 passed**（约 4.6s）。
+结果：**18 passed**（约 7s）。
 
 求解器（`tests/test_solver.py`，9 项）：
 
@@ -36,6 +36,23 @@ API 全流程（`tests/test_api_flow.py`，4 项，每个用例独立临时 SQLi
     （表+单）→旧单 `departable=false` 且原因含“复秤”→旧表报装 409→同重量复秤不失效→
     新重量建表开新单→列表/称重流水落库；
 13. `test_infeasible_plan_cannot_issue_order` — 无解表报装返回 409 且不开单。
+
+展箱交展复检（`tests/test_handover.py`，5 项，每个用例独立临时 SQLite）：
+
+14. `test_handover_full_flow_defer_to_ready` — 未设限值+未报卸箱暂缓 → 设限值
+    （重复设定为更新）→ 登记卸箱秒号 → 窗口缺测暂缓 → 补传部分秒 → 同秒同值重传
+    幂等去重 → 同秒异值 409 整批退回且库内不变 → 批内同秒异值 409 → 批内同秒同值
+    去重 → 缺测清零剩超限待检 → 误报非超限秒 409 → 确认超限秒后可交展 →
+    重复确认幂等 → 整趟总览（B01 可交展、其余箱未报卸箱暂缓）；
+15. `test_unload_correction_and_backfill_bring_new_over_limit` — 确认后更正卸箱
+    秒号（6→8）窗口扩大、新段缺测 → 补传带出新超限秒 → 原确认仍覆盖旧秒、
+    新秒待检 → 只确认新秒即可交展 → 卸箱改回 6 秒窗口缩小仍保持可交展；
+16. `test_out_of_order_backfill_and_query_during_backfill` — 乱序 3 批补传
+    （先尾后首再中段），每批之间照常查箱、缺测秒段逐批收缩；跨批重叠同值去重；
+17. `test_box_identity_and_not_found` — 箱不在出车单实装明细 404（查箱/卸箱/确认），
+    出车单不存在各端点均 404；
+18. `test_handover_input_validation` — 秒号 0、限值 0、空批次、空确认、确认秒号
+    重复均 422。
 
 ## 2. 端到端 HTTP 演示：`python scripts/demo_flow.py http://127.0.0.1:8000`
 
@@ -65,10 +82,39 @@ API 全流程（`tests/test_api_flow.py`，4 项，每个用例独立临时 SQLi
   新单准出且单号不同；
 - 列表核对：2 张配载表、2 张出车单、15 条称重流水（含 `source=reweigh`）。
 
+## 2b. 交展复检端到端演示：`python scripts/demo_handover.py`
+
+对常驻 uvicorn 执行（本次实测于临时库 + 8012 端口），结果：
+
+```
+演示完成：28 项断言通过，0 项失败。   （退出码 0）
+```
+
+覆盖环节（从暂缓到可交展的完整故事线）：
+
+- 建表报装开出车单 `DC20261206-211408-6ca3`（实装 6 箱，B01 第 1 站卸）；
+- 认箱：陌生箱号 ZZ9 查箱 404，“不在出车单实装明细中”；
+- 未设限值 + 未报卸箱 → 暂缓（两种原因码齐全）；
+- `PUT impact-limit` 设 2.5g（再次调用为更新，`created=false`）；
+- 登记 B01 卸箱秒号 10801（约 3 小时）→ 窗口 1~10800 全缺测 → 暂缓；
+- **3 小时日志乱序 3 批补传**（先 8001~10800，再 1~4000，最后 4001~8000），
+  每批之间照常查箱：缺测秒段从 1~10800 → 1~8000 → 4001~8000 → 清零，
+  超限待检秒随补传逐步出现（9000 → 100/2500/9000 → 100/2500/5000/9000）；
+- 同秒同值重传 4000 条 → `inserted=0, duplicates_same_value=4000`，只记一条；
+- 同秒异值（第 100 秒报 9.9g）→ 409 整批退回，`conflicts` 给出库存值/传入值，
+  同批的第 4001 秒确认未写入；
+- 误报非超限秒（第 7 秒）→ 409，`invalid_seconds=[7]`；
+- 复检确认 [100, 2500, 5000, 9000] → `handover_ready=true` **可交展**；
+- 更正卸箱秒号 10801→10821 并补传 10801~10820（第 10810 秒 3.8g 超限）→
+  **新超限秒不在原确认范围**，箱重新暂缓；原确认仍覆盖 [100,2500,5000,9000]；
+- 确认第 10810 秒 → 再度可交展；
+- 整趟总览：6 箱中 B01 可交展、5 箱未报卸箱暂缓。
+
 ## 3. 数据库直查核对（sqlite3）
 
 ```
 tables: weighings / stowage_plans / dispatch_orders
+        trip_impact_limits / unload_events / impact_samples / recheck_confirmations
 plans:
   PL20261206-100439-2237  feasible=1 status=invalid  moved=1 margin=21.5
                          invalid_reason=箱 B05 复秤改重（420kg → 460kg）…
@@ -78,6 +124,11 @@ orders:
   DC20261206-100439-e1bb  plan=...ecd0 status=issued
 B05 称重链: 420(plan_input, 旧表) → 460(reweigh) → 460(plan_input, 新表)
 dispatch_orders.plan_no 外键 → stowage_plans.plan_no 存在
+交展复检（demo_handover 实跑后抽查临时库）:
+  trip_impact_limits: 1 行（2.5g）
+  unload_events: B01 unload_second=10821（更正后值，单行更新）
+  impact_samples: 10820 行（第 1~10820 秒连续无洞，秒号唯一）
+  recheck_confirmations: B01 共 5 行（100/2500/5000/9000/10810）
 ```
 
 ## 4. 其它核对
@@ -86,8 +137,8 @@ dispatch_orders.plan_no 外键 → stowage_plans.plan_no 存在
 - 演示页内联脚本抽取后 `node --check`：语法通过（Node v22）；
 - `docker-compose.yml` 经 PyYAML 解析：服务、端口 `8000:8000`、
   `DB_PATH=/app/data/stowage.db`、绑定卷 `./data:/app/data`、healthcheck 均正确；
-- 一键脚本 `bash scripts/selftest.sh`：退出码 0（pytest 13 passed + 临时库 8011 端口
-  端到端 44 断言）。
+- 一键脚本 `bash scripts/selftest.sh`：退出码 0（pytest 18 passed + 临时库 8011 端口
+  配载端到端 44 断言 + 交展复检端到端 28 断言）。
 
 ## 5. 未在本沙箱执行 / 待补
 
@@ -95,6 +146,7 @@ dispatch_orders.plan_no 外键 → stowage_plans.plan_no 存在
   （python:3.11-slim + 固定依赖 + HEALTHCHECK + 相同 uvicorn 启动命令）与
   `docker-compose.yml`，需在带 Docker 的环境做一次构建冒烟；
 - 未做浏览器真机点击演示页（仅做了 JS 语法检查与 HTTP 层断言；页面调用的全部接口
-  均已被 demo_flow/pytest 覆盖）；
+  均已被 demo_flow / demo_handover / pytest 覆盖）；
 - `/docs` Swagger UI 静态资源走 CDN，离线浏览器环境可能需要本地化 swagger-ui；
+- 交展复检待补：卸箱更正历史流水、复检确认撤销、超限分级、多记录仪来源对账；
 - 无鉴权/多用户、无 CI；这些在 README“已知限制”中列明。

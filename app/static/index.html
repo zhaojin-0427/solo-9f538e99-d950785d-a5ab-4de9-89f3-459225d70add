@@ -58,7 +58,7 @@
 <body>
 <header>
   <h1>🚚 巡展车 · 单车多站配载流程演示</h1>
-  <p>FastAPI + SQLite ｜ 物理轴荷模型 · 全枚举最优配载 · 称重/配载表/出车单状态流转
+  <p>FastAPI + SQLite ｜ 物理轴荷模型 · 全枚举最优配载 · 称重/配载表/出车单状态流转 · 展箱交展复检
      ｜ 接口文档：<a href="/docs" target="_blank">/docs (Swagger)</a> · <a href="/redoc" target="_blank">/redoc</a> · <a href="/api/health" target="_blank">/api/health</a></p>
 </header>
 <div class="wrap">
@@ -92,6 +92,28 @@
       <h2>🗂️ 单据与流转</h2>
       <div id="orders"><span class="muted">执行 ③ 之后显示配载表号 / 出车单号与状态。</span></div>
     </div>
+  </div>
+
+  <div class="card">
+    <h2>📦 展箱交展复检（场馆侧 · 从暂缓到可交展）</h2>
+    <div class="muted" style="margin-bottom:8px">
+      凭出车单实装箱号 + 配载表卸货站次认箱；每趟设冲击限值；记录仪秒级日志可乱序分批补传
+      （同秒同值去重、同秒异值整批退回）；未报卸箱 / 缺测 / 有超限秒待检即暂缓交展；
+      复检确认按秒覆盖，补传或更正卸箱带出的新超限秒需再次确认。
+    </div>
+    <div class="steps">
+      <button class="stepbtn primary" data-hstep="trip"><b>⑪ 开新趟+设限值</b><span>plans+report+impact-limit</span></button>
+      <button class="stepbtn" data-hstep="unload"><b>⑫ 登记卸箱秒号</b><span>PUT unload → 查箱暂缓</span></button>
+      <button class="stepbtn" data-hstep="batch1"><b>⑬ 补传批次1</b><span>impact-logs → 仍暂缓</span></button>
+      <button class="stepbtn" data-hstep="batch2"><b>⑭ 补传批次2</b><span>缺测清零·超限待检</span></button>
+      <button class="stepbtn primary" data-hstep="confirm"><b>⑮ 复检确认超限秒</b><span>→ 可交展</span></button>
+      <button class="stepbtn danger" data-hstep="conflict"><b>⑯ 异值补传</b><span>409 整批退回</span></button>
+      <button class="stepbtn danger" data-hstep="correct"><b>⑰ 更正卸箱+新超限</b><span>原确认不覆盖新秒</span></button>
+      <button class="stepbtn primary" data-hstep="confirm2"><b>⑱ 确认新超限秒</b><span>→ 再度可交展</span></button>
+      <button class="stepbtn" data-hstep="all"><b>▶ 一键跑交展复检</b><span>按 ⑪→⑱ 自动执行</span></button>
+    </div>
+    <div id="hbanner"></div>
+    <div id="hstatus"></div>
   </div>
 
   <div class="card">
@@ -333,6 +355,112 @@ async function runAll(){
   }catch(e){ banner('一键演示中断：'+esc(e.message),'bad'); }
   finally{ btns.forEach(b=>b.disabled=false); }
 }
+
+/* ---------------- 展箱交展复检演示（数据来自 GET /api/demo/scenario 的 handover 段） ---------------- */
+const trip = { orderNo:null, box:null };
+function hbanner(msg, kind){ const b=$('#hbanner'); b.className='banner '+(kind||'info'); b.innerHTML=msg; }
+
+function renderHandover(st){
+  if(!st){ $('#hstatus').innerHTML=''; return; }
+  const segs = st.missing_segments&&st.missing_segments.length
+    ? st.missing_segments.map(s=>`${s.start}~${s.end}（${s.length}秒）`).join('、') : '无';
+  const overs = (st.over_limit_seconds||[]).map(o=>
+    `<span class="chip">第${o.second_no}秒 ${o.peak_g}g ${o.recheck_status==='confirmed'?'✅已复检':'⏳待复检'}</span>`).join('')||'无';
+  $('#hstatus').innerHTML = `
+   <div class="banner ${st.handover_ready?'ok':'bad'}" style="margin-top:8px">
+     箱 <span class="mono">${st.box_code}</span>（第${st.unload_stop}站卸，实装 ${st.slot_no} 号位）
+     ｜ 限值 <b>${st.impact_limit_g??'未设'}</b>g ｜ 卸箱秒号 <b>${st.unload_second??'未报'}</b>
+     ｜ <b>${st.handover_ready?'✅ 可交展':'⏸ 暂缓交展'}</b><br>
+     考核窗口：${st.window?`第 ${st.window.first_second} ~ ${st.window.last_second} 秒（已测 ${st.measured_seconds}/${st.window.expected_seconds}）`:'—（未报卸箱）'}
+     ｜ 缺测秒段：${segs}<br>超限秒：${overs}
+     ${st.defer_reasons&&st.defer_reasons.length?'<br>暂缓原因：'+st.defer_reasons.map(d=>esc(d.message)).join('；'):''}
+   </div>`;
+}
+
+async function hQuery(){ const st = await api('GET', `/api/dispatch-orders/${trip.orderNo}/boxes/${trip.box}/handover`); renderHandover(st); return st; }
+
+async function hTrip(){
+  const h = state.scenario.handover; trip.box = h.box_code;
+  const plan = await api('POST','/api/stowage-plans', {...state.scenario.request, objective:'min_moves'});
+  const rep = await api('POST', `/api/stowage-plans/${plan.plan_no}/loading-report`,
+    {positions:plan.assignments.map(a=>({box_code:a.box_code,slot_no:a.assigned_slot_no})), reporter:'装车员-交展演示'});
+  trip.orderNo = rep.order.order_no;
+  const lim = await api('PUT', `/api/dispatch-orders/${trip.orderNo}/impact-limit`, h.impact_limit);
+  hbanner(`⑪ 新一趟运输：出车单 <span class="mono">${trip.orderNo}</span>（认箱：单上实装 ${trip.box} + 表上第 1 站卸）<br>${esc(lim.message)}`,'ok');
+  renderHandover(null);
+}
+async function hUnload(){
+  const h = state.scenario.handover;
+  const r = await api('PUT', `/api/dispatch-orders/${trip.orderNo}/boxes/${trip.box}/unload`, h.unload);
+  const st = await hQuery();
+  hbanner(`⑫ ${esc(r.message)}<br>查箱：缺测 ${st.missing_seconds} 秒 → <b>暂缓交展</b>`,'bad');
+}
+async function hBatch(key, note){
+  const h = state.scenario.handover;
+  const r = await api('POST', `/api/dispatch-orders/${trip.orderNo}/impact-logs`, h[key]);
+  const st = await hQuery();
+  hbanner(`${note} ${esc(r.message)}<br>查箱：缺测 ${st.missing_seconds} 秒，待复检超限秒 [${st.pending_recheck_seconds.join(', ')||'无'}] → <b>${st.handover_ready?'可交展':'暂缓交展'}</b>`, st.handover_ready?'ok':'bad');
+}
+async function hConfirm(){
+  const h = state.scenario.handover;
+  const r = await api('POST', `/api/dispatch-orders/${trip.orderNo}/boxes/${trip.box}/recheck-confirmations`,
+    {seconds:h.confirm_seconds, confirmed_by:'场馆复检员', note:'现场复检通过'});
+  renderHandover(r.handover);
+  hbanner(`⑮ ${esc(r.message)}<br><span class="muted">${esc(r.coverage_note)}</span>`, r.handover.handover_ready?'ok':'bad');
+}
+async function hConflict(){
+  const h = state.scenario.handover;
+  try {
+    await api('POST', `/api/dispatch-orders/${trip.orderNo}/impact-logs`, h.conflict_batch);
+    hbanner('⑯ 意外：异值批次竟然写入？','bad');
+  } catch(e){
+    const d=e.data&&e.data.detail;
+    hbanner(`⑯ 同秒异值被整批退回（HTTP ${e.status}）：${esc(d&&d.message||e.message)}<br>冲突：${esc(JSON.stringify(d&&d.conflicts||d&&d.intra_batch_conflicts||[]))}`,'bad');
+  }
+}
+async function hCorrect(){
+  const h = state.scenario.handover;
+  const r = await api('PUT', `/api/dispatch-orders/${trip.orderNo}/boxes/${trip.box}/unload`, h.correction.unload);
+  const up = await api('POST', `/api/dispatch-orders/${trip.orderNo}/impact-logs`, h.correction.batch3);
+  const st = await hQuery();
+  hbanner(`⑰ ${esc(r.message)}<br>补传：${esc(up.message)}<br>新超限秒 [${st.pending_recheck_seconds.join(', ')}] 不在原确认范围（原确认仍覆盖 [${st.confirmed_seconds.join(', ')}]）→ <b>重新暂缓</b>`,'bad');
+}
+async function hConfirm2(){
+  const h = state.scenario.handover;
+  const r = await api('POST', `/api/dispatch-orders/${trip.orderNo}/boxes/${trip.box}/recheck-confirmations`,
+    {seconds:h.correction.confirm_seconds, confirmed_by:'场馆复检员'});
+  renderHandover(r.handover);
+  hbanner(`⑱ ${esc(r.message)}`, r.handover.handover_ready?'ok':'bad');
+}
+
+const hhandlers = {trip:hTrip, unload:hUnload,
+  batch1:()=>hBatch('batch1','⑬'), batch2:()=>hBatch('batch2','⑭'),
+  confirm:hConfirm, conflict:hConflict, correct:hCorrect, confirm2:hConfirm2};
+
+async function ensureTrip(){ if(!trip.orderNo) await hTrip(); }
+
+document.querySelectorAll('.stepbtn[data-hstep]').forEach(btn=>{
+  btn.addEventListener('click', async ()=>{
+    const k = btn.dataset.hstep;
+    btn.disabled=true;
+    try{
+      if(k==='all'){
+        const bs=[...document.querySelectorAll('.stepbtn[data-hstep]')]; bs.forEach(b=>b.disabled=true);
+        try{
+          hbanner('▶ 开始交展复检演示…','info');
+          await hTrip(); await hUnload(); await hBatch('batch1','⑬'); await hBatch('batch2','⑭');
+          await hConfirm(); await hConflict(); await hCorrect(); await hConfirm2();
+          hbanner('✅ 交展复检演示结束：暂缓（未报卸箱/缺测/超限待检）→ 复检确认 → 可交展 → 更正带出新超限再暂缓 → 再确认再可交展。','ok');
+        }catch(e){ hbanner('演示中断：'+esc(e.message),'bad'); }
+        finally{ bs.forEach(b=>b.disabled=false); }
+        return;
+      }
+      if(k!=='trip') await ensureTrip();
+      await hhandlers[k]();
+    }catch(e){ hbanner('步骤失败：'+esc(e.message)+(e.status?`（HTTP ${e.status}）`:''),'bad'); }
+    finally{ btn.disabled=false; }
+  });
+});
 
 (async function init(){
   try{

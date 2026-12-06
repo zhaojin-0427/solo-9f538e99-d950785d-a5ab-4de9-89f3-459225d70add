@@ -116,3 +116,63 @@ class LoadingReportIn(BaseModel):
         ..., min_length=1, description="实装明细：每个箱实际所在箱位，须与配载表一致"
     )
     reporter: str | None = Field(default=None, max_length=60, description="上报人/装车员（可选）")
+
+
+# ---------------------------------------------------------------- 展箱交展复检
+
+class ImpactLimitIn(BaseModel):
+    """设定/更新一趟（一张出车单）的冲击限值。"""
+
+    impact_limit_g: float = Field(
+        ..., gt=0, le=1000, description="本趟冲击限值（g）：记录仪秒峰值超过它即判超限", examples=[2.5]
+    )
+    note: str | None = Field(default=None, max_length=200, description="备注（如限值依据）")
+    updated_by: str | None = Field(default=None, max_length=60, description="设定人（可选）")
+
+
+class ImpactSampleIn(BaseModel):
+    """一条记录仪秒级冲击峰值。"""
+
+    second_no: int = Field(..., ge=1, description="秒号：发车起第几秒（第 1 秒起）", examples=[1])
+    peak_g: float = Field(..., ge=0, le=1000, description="该秒冲击峰值（g）", examples=[1.32])
+
+
+class ImpactLogBatchIn(BaseModel):
+    """记录仪日志补传批次（可乱序、可跨批重叠；同秒同值去重，同秒异值整批退回）。"""
+
+    records: list[ImpactSampleIn] = Field(
+        ..., min_length=1, max_length=50000,
+        description="本批秒级记录；数小时日志可拆多批乱序补传",
+    )
+    source: str | None = Field(default=None, max_length=60, description="记录仪/批次来源标识")
+
+
+class UnloadReportIn(BaseModel):
+    """登记/更正某箱在某站的实际卸箱秒号。"""
+
+    unload_second: int = Field(
+        ..., ge=1, description="实际卸箱秒号：发车起第几秒卸下（考核窗口为第 1 秒至该秒前一秒）",
+        examples=[3600],
+    )
+    reporter: str | None = Field(default=None, max_length=60, description="登记人/站点（可选）")
+
+
+class RecheckConfirmIn(BaseModel):
+    """场馆复检通过后，按箱报上查过的超限秒号。"""
+
+    seconds: list[int] = Field(
+        ..., min_length=1,
+        description="本次复检确认覆盖的超限秒号；须都是该箱当前待复检/已超限的秒",
+        examples=[[3, 10]],
+    )
+    confirmed_by: str | None = Field(default=None, max_length=60, description="复检人（可选）")
+    note: str | None = Field(default=None, max_length=200, description="复检结论备注")
+
+    @model_validator(mode="after")
+    def _check_seconds(self) -> "RecheckConfirmIn":
+        for s in self.seconds:
+            if s < 1:
+                raise ValueError("秒号必须 >= 1")
+        if len(set(self.seconds)) != len(self.seconds):
+            raise ValueError("seconds 内秒号不得重复")
+        return self
